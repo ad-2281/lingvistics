@@ -1,7 +1,18 @@
 // public/js/config.js
-// Configuration for Supabase URL and Anon Key.
-// In CI/CD (GitHub Pages), this file is automatically written with repository secrets.
-// In local development, you can override window.__ENV__ or update the fallback values below.
+// Browser runtime configuration for Supabase.
+// Reads ONLY public client settings from window.__ENV__ (provided by gitignored public/js/env.js):
+//   - Local dev: generated from .env by `npm run config` (runs automatically via `npm run dev`)
+//   - Production (GitHub Pages): generated from GitHub Actions secrets during deploy
 
-export const SUPABASE_URL = window.__ENV__?.SUPABASE_URL || "https://xyzcompany.supabase.co";
-export const SUPABASE_ANON_KEY = window.__ENV__?.SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_anon_key";
+const env = globalThis.__ENV__ ?? {};
+
+export const SUPABASE_URL = typeof env.SUPABASE_URL === 'string' ? env.SUPABASE_URL.trim() : '';
+export const SUPABASE_ANON_KEY = typeof env.SUPABASE_ANON_KEY === 'string' ? env.SUPABASE_ANON_KEY.trim() : '';
+export const isConfigValid = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+
+if (!isConfigValid) {
+  console.error(
+    '[config] Missing Supabase configuration (SUPABASE_URL / SUPABASE_ANON_KEY). ' +
+    'Run `npm run config` (or `npm run dev`) to generate public/js/env.js from your .env file.'
+  );
+}

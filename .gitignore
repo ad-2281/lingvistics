@@ -1,6 +1,7 @@
-# Environment variables
+# Environment variables & generated client config
 .env
 .env.local
+public/js/env.js
 input_content/
 input_raw_lessons/
 
