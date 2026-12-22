@@ -1,7 +1,49 @@
 // public/js/homeworkRunner.js
-// Renders homework exercises, manages attempts/retakes, and executes server-side grading RPC.
+// Renders homework exercises, manages attempts/retakes, supports both server-side
+// grading RPC and client self-contained JS grading with isolated CSS/JS execution.
 
 import { supabase } from './supabaseClient.js';
+import {
+  scopeCss,
+  executeScopedScript,
+  cleanupScopesByPrefix,
+  removeLeakedCommentNodes
+} from './contentSandbox.js';
+
+const SELF_CONTAINED_MARKERS = [
+  '{{ALLOW_RETAKES}}',
+  'homeworkKey',
+  'gradeHomework',
+  'checkHomework',
+  'checkAnswers',
+  'autoGrade'
+];
+
+function isSelfContainedExercise(exercise) {
+  const js = exercise?.scoped_js || '';
+  return SELF_CONTAINED_MARKERS.some(marker => js.includes(marker));
+}
+
+function getLocalAttemptKey(userId, exerciseId) {
+  return `lingvistics_sc_attempt_${userId}_${exerciseId}`;
+}
+
+function loadLocalAttempt(userId, exerciseId) {
+  try {
+    const raw = localStorage.getItem(getLocalAttemptKey(userId, exerciseId));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalAttempt(userId, exerciseId, payload) {
+  try {
+    localStorage.setItem(getLocalAttemptKey(userId, exerciseId), JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 /**
  * Loads and renders all homework exercises for a given lesson.
@@ -12,8 +54,10 @@ import { supabase } from './supabaseClient.js';
 export async function renderHomework(container, lesson, profile) {
   if (!container || !lesson) return;
 
+  cleanupScopesByPrefix('homework-');
+
   container.innerHTML = `
-    <div class="homework-runner-container max-w-4xl mx-auto pb-16">
+    <div class="homework-runner-container max-w-5xl mx-auto pb-16">
       
       <!-- Header -->
       <div class="pb-4 mb-6 border-b border-slate-200">
@@ -24,7 +68,7 @@ export async function renderHomework(container, lesson, profile) {
           ${lesson.title} — Teme & Evaluare
         </h1>
         <p class="text-sm text-slate-600 mt-1">
-          Rezolvați cerințele de mai jos. Răspunsurile sunt evaluate automat pe server.
+          Rezolvați cerințele de mai jos.
         </p>
       </div>
 
@@ -66,9 +110,9 @@ export async function renderHomework(container, lesson, profile) {
       return;
     }
 
-    // 2. Fetch user's existing submissions for these exercises
+    // 2. Fetch user's existing server submissions for these exercises
     const exerciseIds = exercises.map(e => e.id);
-    const { data: submissions, error: subErr } = await supabase
+    const { data: submissions } = await supabase
       .from('submissions')
       .select('*')
       .eq('user_id', profile.id)
@@ -81,12 +125,11 @@ export async function renderHomework(container, lesson, profile) {
 
     // Render each homework exercise
     exercises.forEach(ex => {
-      // Find latest submission for this exercise
       const exSubs = (submissions || []).filter(s => s.exercise_id === ex.id);
       const latestSub = exSubs.length > 0 ? exSubs[0] : null;
       const attemptCount = exSubs.length;
 
-      const card = renderExerciseCard(ex, latestSub, attemptCount);
+      const card = renderExerciseCard(ex, latestSub, attemptCount, profile);
       listEl.appendChild(card);
     });
 
@@ -103,21 +146,28 @@ export async function renderHomework(container, lesson, profile) {
 /**
  * Builds the exercise card element with attempt metadata and form handlers.
  */
-function renderExerciseCard(exercise, latestSubmission, attemptCount) {
+function renderExerciseCard(exercise, latestSubmission, serverAttemptCount, profile) {
   const card = document.createElement('div');
   card.className = "bg-white border border-slate-200 rounded-2xl p-6 shadow-sm";
   card.id = `exercise-card-${exercise.id}`;
 
+  const selfContained = isSelfContainedExercise(exercise);
+  const localAttempt = selfContained ? loadLocalAttempt(profile.id, exercise.id) : null;
+
   const allowRetakes = exercise.allow_retakes === true;
-  const maxAttempts = exercise.max_attempts || 1;
-  const hasSubmissions = attemptCount > 0;
-  
+  const maxAttempts = typeof exercise.max_attempts === 'number' ? exercise.max_attempts : 1;
+  const revealOnExhausted = true;
+  const effectiveAttemptCount = selfContained
+    ? Math.max(serverAttemptCount, localAttempt?.attemptsUsed || 0)
+    : serverAttemptCount;
+  const hasSubmissions = effectiveAttemptCount > 0;
+
   // Can user submit now?
   let canSubmit = true;
   if (hasSubmissions) {
     if (!allowRetakes) {
       canSubmit = false;
-    } else if (maxAttempts > 0 && attemptCount >= maxAttempts) {
+    } else if (maxAttempts > 0 && effectiveAttemptCount >= maxAttempts) {
       canSubmit = false;
     }
   }
@@ -127,12 +177,13 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
   if (!allowRetakes) {
     policyBadge = `<span class="px-2.5 py-1 bg-slate-100 text-slate-700 rounded-full text-xs font-semibold">O singură trimitere permisă</span>`;
   } else if (maxAttempts === 0) {
-    policyBadge = `<span class="px-2.5 py-1 bg-blue-50 text-blue-700 rounded-full text-xs font-semibold">Reîncercări nelimitate (Încercarea ${attemptCount + 1})</span>`;
+    policyBadge = `<span class="px-2.5 py-1 bg-blue-50 text-blue-700 rounded-full text-xs font-semibold">Reîncercări nelimitate (Încercarea ${effectiveAttemptCount + 1})</span>`;
   } else {
-    policyBadge = `<span class="px-2.5 py-1 bg-purple-50 text-purple-700 rounded-full text-xs font-semibold">Încercarea ${Math.min(attemptCount + (canSubmit ? 1 : 0), maxAttempts)} din ${maxAttempts}</span>`;
+    policyBadge = `<span class="px-2.5 py-1 bg-purple-50 text-purple-700 rounded-full text-xs font-semibold">Încercarea ${Math.min(effectiveAttemptCount + (canSubmit ? 1 : 0), maxAttempts)} din ${maxAttempts}</span>`;
   }
 
-  // Score Badge
+  // Score Badge (ensure #total-score-val exists for self-contained exercises whose <header> was stripped)
+  const promptHasTotalScoreVal = (exercise.prompt_html || '').includes('id="total-score-val"');
   let scoreBadge = "";
   if (latestSubmission) {
     const isOverride = latestSubmission.manual_override_score !== null;
@@ -140,6 +191,13 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
       <span class="px-3 py-1 bg-emerald-100 text-emerald-900 rounded-xl text-sm font-black inline-flex items-center gap-1.5 shadow-sm">
         <svg class="w-4 h-4 text-emerald-600" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/></svg>
         Punctaj: ${latestSubmission.final_score} / ${exercise.max_score} p. ${isOverride ? '(Corectat manual)' : ''}
+      </span>
+    `;
+  } else if (selfContained && !promptHasTotalScoreVal) {
+    const savedScore = localAttempt?.scoreText || `— / ${exercise.max_score}`;
+    scoreBadge = `
+      <span class="px-3.5 py-1.5 bg-slate-900 text-white rounded-xl text-sm font-black inline-flex items-center gap-1.5 shadow-sm">
+        Punctaj Obținut: <span id="total-score-val" class="text-sky-300">${savedScore}</span> p.
       </span>
     `;
   }
@@ -158,12 +216,17 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
     `;
   }
 
+  const wrapperTag = selfContained ? 'div' : 'form';
+  const wrapperAttrs = selfContained
+    ? 'class="hw-form space-y-4"'
+    : 'class="hw-form space-y-4" onsubmit="return false;"';
+
   card.innerHTML = `
     <!-- Top Metadata -->
     <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-4 mb-4 border-b border-slate-100 gap-2">
       <div>
         <h2 class="text-xl font-bold text-slate-900">${exercise.title}</h2>
-        <div class="flex items-center gap-2 mt-1">
+        <div class="flex flex-wrap items-center gap-2 mt-1">
           ${policyBadge}
           <span class="text-xs text-slate-400">Total: ${exercise.max_score} puncte</span>
         </div>
@@ -175,56 +238,75 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
 
     ${feedbackBanner}
 
-    <!-- Exercise Form Content Mount -->
-    <form class="hw-form space-y-4" onsubmit="return false;">
-      <div class="exercise-prompt-mount prose max-w-none">
+    <!-- Exercise Content Mount -->
+    <${wrapperTag} ${wrapperAttrs}>
+      <div class="exercise-prompt-mount ${selfContained ? '' : 'prose'} max-w-none">
         ${exercise.prompt_html}
       </div>
 
       <div class="hw-result-alert hidden mt-4 p-4 rounded-xl text-sm font-semibold"></div>
 
-      <!-- Action Button Area -->
-      <div class="pt-4 border-t border-slate-100 flex items-center justify-between">
-        <div class="text-xs text-slate-500">
-          ${
-            !canSubmit 
-              ? `<span class="text-slate-500 font-medium">⚠️ Trimiterea este blocată (a fost atins numărul maxim de încercări). Răspunsurile sunt în mod doar-citire.</span>` 
-              : `Toate răspunsurile sunt înregistrate la trimitere.`
-          }
-        </div>
+      ${
+        selfContained
+          ? `
+            <div class="pt-3 border-t border-slate-100 text-xs text-slate-500 hw-sc-status">
+              ${
+                !canSubmit
+                  ? `<span class="text-amber-700 font-semibold">⚠️ Ați atins numărul maxim de încercări. Răspunsurile sunt în mod doar-citire.</span>`
+                  : `<span>Folosiți butonul de verificare din exercițiu pentru a calcula punctajul.</span>`
+              }
+            </div>
+          `
+          : `
+            <!-- Action Button Area (Server-side graded exercises) -->
+            <div class="pt-4 border-t border-slate-100 flex items-center justify-between">
+              <div class="text-xs text-slate-500">
+                ${
+                  !canSubmit
+                    ? `<span class="text-slate-500 font-medium">⚠️ Trimiterea este blocată (a fost atins numărul maxim de încercări). Răspunsurile sunt în mod doar-citire.</span>`
+                    : `Toate răspunsurile sunt înregistrate la trimitere.`
+                }
+              </div>
 
-        <button type="button" class="btn-submit-hw px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md transition inline-flex items-center gap-2 ${
-          !canSubmit ? 'hidden' : ''
-        }">
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-          <span>Trimite Tema</span>
-        </button>
-      </div>
-    </form>
+              <button type="button" class="btn-submit-hw px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md transition inline-flex items-center gap-2 ${
+                !canSubmit ? 'hidden' : ''
+              }">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                <span>Trimite Tema</span>
+              </button>
+            </div>
+          `
+      }
+    </${wrapperTag}>
   `;
 
-  // Inject exercise scoped CSS if present
+  const promptMount = card.querySelector('.exercise-prompt-mount');
+
+  // Remove leaked HTML comments from older ingestion runs
+  removeLeakedCommentNodes(promptMount);
+
+  // Inject strictly scoped CSS (cannot leak to app header/sidebar/other cards)
   if (exercise.scoped_css) {
     const styleEl = document.createElement('style');
-    styleEl.textContent = exercise.scoped_css;
+    styleEl.textContent = scopeCss(exercise.scoped_css, `#exercise-card-${exercise.id}`);
     card.appendChild(styleEl);
   }
 
-  // Inject exercise scoped JS if present
-  if (exercise.scoped_js) {
-    const scriptEl = document.createElement('script');
-    scriptEl.textContent = `(function() { try { ${exercise.scoped_js} } catch(e) { console.warn(e); } })();`;
-    card.appendChild(scriptEl);
-  }
+  // Keep special-character helper bars pinned below the 48px tabs bar while scrolling
+  promptMount.querySelectorAll('.char-bar, .char-keyboard').forEach(bar => {
+    bar.style.position = 'sticky';
+    bar.style.top = '56px';
+    bar.style.zIndex = '15';
+  });
 
-  // Populate past answers if student already submitted
-  if (latestSubmission && latestSubmission.answers_json) {
-    const answers = latestSubmission.answers_json;
+  // Populate past answers before running JS so exhausted self-contained exercises can grade/reveal them
+  const pastAnswers = latestSubmission?.answers_json || localAttempt?.answers || null;
+  if (pastAnswers) {
     const inputs = card.querySelectorAll('input, select, textarea');
     inputs.forEach(input => {
       const key = input.name || input.dataset.questionKey || input.id;
-      if (key && answers[key] !== undefined) {
-        input.value = answers[key];
+      if (key && pastAnswers[key] !== undefined) {
+        input.value = pastAnswers[key];
       }
       if (!canSubmit) {
         input.disabled = true;
@@ -233,13 +315,82 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
     });
   }
 
-  // Submit Handler
+  // Helper to lock reset/submit buttons on self-contained exercises
+  const lockSelfContainedControls = () => {
+    card.querySelectorAll('input, select, textarea').forEach(el => {
+      el.disabled = true;
+      el.classList.add('bg-slate-100', 'cursor-not-allowed', 'text-slate-600');
+    });
+    card.querySelectorAll(
+      'button[onclick*="gradeHomework"], button[onclick*="checkHomework"], button[onclick*="resetHomework"]'
+    ).forEach(btn => {
+      btn.style.display = 'none';
+    });
+    const statusEl = card.querySelector('.hw-sc-status');
+    if (statusEl) {
+      statusEl.innerHTML = `<span class="text-amber-700 font-semibold">⚠️ Ați atins numărul maxim de încercări. Răspunsurile sunt în mod doar-citire.</span>`;
+    }
+  };
+
+  // Inject & execute scoped JS (with runtime placeholder substitution for self-contained shims)
+  if (exercise.scoped_js && exercise.scoped_js.trim() !== '') {
+    let hydratedJs = exercise.scoped_js;
+
+    if (selfContained) {
+      const effectiveMaxAttempts = maxAttempts > 0 ? maxAttempts : 999999;
+      hydratedJs = hydratedJs
+        .replace(/\{\{ALLOW_RETAKES\}\}/g, allowRetakes ? 'true' : 'false')
+        .replace(/\{\{REVEAL_ON_EXHAUSTED\}\}/g, revealOnExhausted ? 'true' : 'false')
+        .replace(/\{\{ATTEMPTS_USED\}\}/g, String(effectiveAttemptCount))
+        .replace(/\{\{MAX_ATTEMPTS\}\}/g, String(effectiveMaxAttempts));
+
+      // Record self-contained attempts locally so page reloads honor attempt limits & restore score
+      window.__platformRecordAttempt = (newAttemptsUsed) => {
+        const answers = {};
+        card.querySelectorAll('input, select, textarea').forEach(input => {
+          const key = input.name || input.dataset.questionKey || input.id;
+          if (key) answers[key] = input.value.trim();
+        });
+        const scoreEl = card.querySelector('#total-score-val');
+        const scoreText = scoreEl ? scoreEl.textContent.trim() : null;
+
+        saveLocalAttempt(profile.id, exercise.id, {
+          attemptsUsed: newAttemptsUsed,
+          scoreText,
+          answers,
+          updatedAt: new Date().toISOString()
+        });
+
+        const reachedLimit = !allowRetakes || (maxAttempts > 0 && newAttemptsUsed >= maxAttempts);
+        if (reachedLimit) {
+          lockSelfContainedControls();
+        }
+      };
+    }
+
+    executeScopedScript(hydratedJs, {
+      scopeId: `homework-${exercise.id}`
+    });
+
+    // If self-contained exercise is already exhausted on reload, lock controls and keep solutions shown if allowed
+    if (selfContained && !canSubmit) {
+      if (revealOnExhausted && typeof globalThis.gradeHomework === 'function') {
+        try {
+          globalThis.gradeHomework();
+        } catch (err) {
+          console.warn('Could not display exhausted self-contained review:', err);
+        }
+      }
+      lockSelfContainedControls();
+    }
+  }
+
+  // Server-side Submit Handler
   const submitBtn = card.querySelector('.btn-submit-hw');
   const alertEl = card.querySelector('.hw-result-alert');
 
-  if (submitBtn) {
+  if (submitBtn && !selfContained) {
     submitBtn.addEventListener('click', async () => {
-      // Gather inputs
       const answers = {};
       const inputs = card.querySelectorAll('input, select, textarea');
       inputs.forEach(input => {
@@ -270,7 +421,6 @@ function renderExerciseCard(exercise, latestSubmission, attemptCount) {
           <p class="text-xs text-emerald-800 font-normal mt-1">Încercarea #${data.attempt_number} a fost salvată în sistem pentru evaluarea profesorului.</p>
         `;
 
-        // Check if retakes are disabled or limit reached
         const retakesAllowed = data.allow_retakes === true;
         const reachedLimit = data.max_attempts > 0 && data.attempt_number >= data.max_attempts;
 

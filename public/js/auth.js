@@ -324,6 +324,7 @@ export function renderPendingUI(container, profile, onRefresh, onLogout) {
         <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 text-left text-sm mb-6 space-y-1">
           <div><span class="text-slate-500">Nume:</span> <strong class="text-slate-800">${profile?.full_name || '—'}</strong></div>
           <div><span class="text-slate-500">Email:</span> <strong class="text-slate-800">${profile?.email || '—'}</strong></div>
+          <div><span class="text-slate-500">Rol:</span> <strong class="text-blue-700">${(profile?.role || 'student').toUpperCase()}</strong></div>
           <div><span class="text-slate-500">Clasa:</span> <strong class="text-slate-800">${profile?.class_group || 'Nespecificată'}</strong></div>
           <div><span class="text-slate-500">Stare:</span> <span class="inline-flex px-2 py-0.5 rounded text-xs font-bold ${
             isRejected ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'

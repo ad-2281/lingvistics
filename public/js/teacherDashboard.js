@@ -6,9 +6,15 @@ import { getAppConfigData, updateRequireAdminValidation, updateUserRole, updateU
 
 let activeDashboardTab = 'curriculum'; // 'curriculum' | 'evidence' | 'users'
 
-export async function renderTeacherDashboard(container, profile, onCurriculumUpdated) {
+export async function renderTeacherDashboard(container, profile, onCurriculumUpdated, options = {}) {
   if (!container) return;
-  const isAdmin = profile?.role === 'admin';
+  const effectiveRole = profile?.effectiveRole || profile?.role;
+  const isAdmin = effectiveRole === 'admin';
+  const preselectedLessonId = options?.preselectedLessonId || null;
+
+  if (options?.initialTab) {
+    activeDashboardTab = options.initialTab;
+  }
 
   container.innerHTML = `
     <div class="teacher-dashboard-container max-w-6xl mx-auto pb-16">
@@ -71,7 +77,7 @@ export async function renderTeacherDashboard(container, profile, onCurriculumUpd
     contentEl.innerHTML = `<div class="text-center py-12 text-slate-400"><svg class="animate-spin h-8 w-8 mx-auto mb-2 text-blue-600" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg><span class="text-sm">Se încarcă...</span></div>`;
 
     if (activeDashboardTab === 'curriculum') {
-      await renderCurriculumTab(contentEl, onCurriculumUpdated);
+      await renderCurriculumTab(contentEl, onCurriculumUpdated, preselectedLessonId);
     } else if (activeDashboardTab === 'evidence') {
       await renderEvidenceTab(contentEl, container.querySelector('#evidence-modal-container'));
     } else if (activeDashboardTab === 'users') {
@@ -86,7 +92,7 @@ export async function renderTeacherDashboard(container, profile, onCurriculumUpd
 /**
  * 1. Curriculum & Retake Management Tab
  */
-async function renderCurriculumTab(container, onCurriculumUpdated) {
+async function renderCurriculumTab(container, onCurriculumUpdated, preselectedLessonId = null) {
   try {
     // Fetch modules with their lessons and exercises
     const { data: modules, error: modErr } = await supabase
@@ -152,11 +158,19 @@ async function renderCurriculumTab(container, onCurriculumUpdated) {
         html += `<p class="text-xs text-slate-400 italic">Nu există lecții în acest modul.</p>`;
       } else {
         lessons.forEach(les => {
+          const isPreselected = preselectedLessonId && les.id === preselectedLessonId;
           html += `
-            <div class="p-4 bg-slate-50/70 border border-slate-200 rounded-xl space-y-3" id="les-card-${les.id}">
+            <div class="p-4 rounded-xl space-y-3 transition ${
+              isPreselected
+                ? 'bg-blue-50/80 border-2 border-blue-500 ring-2 ring-blue-200 shadow-sm'
+                : 'bg-slate-50/70 border border-slate-200'
+            }" id="les-card-${les.id}">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h3 class="font-bold text-slate-900 text-sm sm:text-base">${les.title}</h3>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h3 class="font-bold text-slate-900 text-sm sm:text-base">${les.title}</h3>
+                    ${isPreselected ? `<span class="px-2 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold uppercase tracking-wide">Selectată</span>` : ''}
+                  </div>
                   <span class="text-xs text-slate-400 font-mono">slug: ${les.slug}</span>
                 </div>
 
@@ -231,6 +245,13 @@ async function renderCurriculumTab(container, onCurriculumUpdated) {
 
     html += `</div>`;
     container.innerHTML = html;
+
+    if (preselectedLessonId) {
+      const targetCard = container.querySelector(`#les-card-${preselectedLessonId}`);
+      if (targetCard) {
+        setTimeout(() => targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+      }
+    }
 
     // Attach Event Handlers for Module Toggles
     container.querySelectorAll('.toggle-mod-pub').forEach(cb => {

@@ -15,7 +15,7 @@ import json
 import re
 import argparse
 from pathlib import Path
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 from dotenv import load_dotenv
 
 # Try importing supabase-py
@@ -48,9 +48,19 @@ TEACHER_UI_SELECTORS = [
 ]
 
 
+def _strip_comments(soup: BeautifulSoup):
+    """Remove all HTML comments so they are never serialized as visible text."""
+    for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+        comment.extract()
+
+
+def _normalize_title_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9ăâîșț]+", " ", (text or "").lower()).strip()
+
+
 def sanitize_lesson_html(raw_html: str):
     """
-    Parses lesson HTML, strips all teacher notes, extracts scoped CSS and JS,
+    Parses lesson HTML, strips HTML comments and teacher notes, extracts scoped CSS and JS,
     and returns (student_html, scoped_css, scoped_js, teacher_notes_html, title).
     """
     soup = BeautifulSoup(raw_html, "lxml")
@@ -62,7 +72,10 @@ def sanitize_lesson_html(raw_html: str):
     elif soup.find("h1"):
         title = soup.find("h1").get_text(strip=True)
 
-    # 2. Extract and Strip Teacher Notes
+    # 2. Remove HTML comments so they never leak into rendered student HTML
+    _strip_comments(soup)
+
+    # 3. Extract and Strip Teacher Notes
     teacher_notes = []
     for selector in TEACHER_SELECTORS:
         for element in soup.select(selector):
@@ -76,7 +89,7 @@ def sanitize_lesson_html(raw_html: str):
 
     teacher_notes_html = "\n".join(teacher_notes).strip()
 
-    # 3. Extract Scoped Styles
+    # 4. Extract Scoped Styles
     styles = []
     for style_tag in soup.find_all("style"):
         if style_tag.string:
@@ -84,7 +97,7 @@ def sanitize_lesson_html(raw_html: str):
         style_tag.decompose()
     scoped_css = "\n\n".join(styles).strip()
 
-    # 4. Extract Scoped Scripts
+    # 5. Extract Scoped Scripts
     # Keep inline scripts (which power show/hide solutions, animations, morphemes)
     # Exclude external scripts (with src)
     scripts = []
@@ -107,10 +120,21 @@ def sanitize_lesson_html(raw_html: str):
         script_tag.decompose()
     scoped_js = "\n\n".join(scripts).strip()
 
-    # 5. Extract Student HTML
+    # 6. Extract Student HTML
     # Prefer <main> or element with id="lesson-root", fallback to <body> inner contents
     target_container = soup.find(id="lesson-root") or soup.find("main") or soup.body
     if target_container:
+        # Remove duplicate leading <h1> if it matches the lesson title (platform shell renders <h1>)
+        first_h1 = target_container.find("h1")
+        if first_h1 and title:
+            norm_h1 = _normalize_title_text(first_h1.get_text())
+            norm_title = _normalize_title_text(title)
+            if norm_h1 and norm_title and (norm_h1 == norm_title or norm_h1 in norm_title or norm_title in norm_h1):
+                parent = first_h1.parent
+                first_h1.decompose()
+                if parent and parent is not target_container and not parent.find(True) and not parent.get_text(strip=True):
+                    parent.decompose()
+
         student_html = "".join(str(c) for c in target_container.contents).strip()
     else:
         student_html = str(soup).strip()
@@ -229,6 +253,9 @@ def sanitize_homework_html(raw_html: str, expected_fields=None, grading_mode: st
                                the platform attempt-control shim around gradeHomework().
     """
     soup = BeautifulSoup(raw_html, "lxml")
+
+    # Remove HTML comments so they never leak into rendered homework HTML
+    _strip_comments(soup)
 
     # Remove any teacher notes / UI controls (applies to all modes)
     for selector in TEACHER_SELECTORS + TEACHER_UI_SELECTORS:

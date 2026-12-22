@@ -6,6 +6,7 @@ import { initAuth, getCurrentProfile, renderAuthUI, renderPendingUI, signOut, fe
 import { renderLesson } from './lessonRunner.js';
 import { renderHomework } from './homeworkRunner.js';
 import { renderTeacherDashboard } from './teacherDashboard.js';
+import { cleanupScopedScript, cleanupScopesByPrefix, clearStyleTag } from './contentSandbox.js';
 
 // Application State
 let state = {
@@ -14,7 +15,8 @@ let state = {
   selectedModule: null,
   selectedLesson: null,
   activeView: 'lesson', // 'lesson' | 'homework' | 'dashboard'
-  previewRole: null // 'student' | 'teacher' | 'admin' (only for admin user preview)
+  previewRole: null, // 'student' | 'teacher' | 'admin' (for admin/teacher view switching)
+  preselectedLessonId: null // lesson to highlight/preselect when switching to admin dashboard
 };
 
 /**
@@ -79,7 +81,8 @@ async function handleLogout() {
     selectedModule: null,
     selectedLesson: null,
     activeView: 'lesson',
-    previewRole: null
+    previewRole: null,
+    preselectedLessonId: null
   };
   initApp();
 }
@@ -90,60 +93,92 @@ async function handleLogout() {
 async function mountAppShell(rootApp) {
   const profile = state.profile;
   const isAdmin = profile.role === 'admin';
+  const canSwitchMode = (profile.role === 'admin' || profile.role === 'teacher');
   const effectiveRole = state.previewRole || profile.role;
   const isTeacherOrAdmin = (effectiveRole === 'teacher' || effectiveRole === 'admin');
 
+  const modeButtons = canSwitchMode
+    ? [
+        { role: 'student', label: 'Elev', shortLabel: 'Elev' },
+        { role: 'teacher', label: 'Profesor', shortLabel: 'Prof' },
+        ...(isAdmin ? [{ role: 'admin', label: 'Admin', shortLabel: 'Admin' }] : [])
+      ]
+    : [];
+
   rootApp.innerHTML = `
-    <div class="min-h-screen flex flex-col bg-slate-50 text-slate-800">
+    <div class="h-screen flex flex-col overflow-hidden bg-slate-50 text-slate-800">
       
       <!-- Top Header Navigation -->
-      <header class="h-16 bg-white border-b border-slate-200 sticky top-0 z-30 px-4 sm:px-6 flex items-center justify-between shadow-xs">
-        <div class="flex items-center gap-3">
-          <button type="button" id="sidebar-toggle-btn" class="lg:hidden p-2 rounded-xl text-slate-600 hover:bg-slate-100 focus:outline-none">
+      <header class="h-16 shrink-0 bg-white border-b border-slate-200 sticky top-0 z-40 px-3 sm:px-6 flex items-center justify-between gap-2 shadow-xs">
+        <div class="flex items-center gap-2 sm:gap-3 min-w-0">
+          <button type="button" id="sidebar-toggle-btn" class="lg:hidden p-2 rounded-xl text-slate-600 hover:bg-slate-100 focus:outline-none shrink-0" aria-label="Deschide meniul">
             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
           </button>
           
-          <div class="flex items-center gap-2.5 cursor-pointer" id="brand-logo-btn">
-            <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-lg shadow-sm">
+          <button type="button" id="brand-logo-btn" class="flex items-center gap-2.5 cursor-pointer text-left hover:opacity-85 transition focus:outline-none rounded-xl p-1 -ml-1 shrink-0" title="Înapoi la pagina principală">
+            <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-lg shadow-sm shrink-0">
               Ω
             </div>
-            <div>
+            <div class="hidden sm:block">
               <span class="font-black text-slate-900 tracking-tight text-base block leading-tight">Lingvistică</span>
               <span class="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Curs & Teme</span>
             </div>
-          </div>
+          </button>
         </div>
 
         <!-- Center / Right Controls -->
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-2 sm:gap-3 min-w-0">
           
-          <!-- Admin Preview Role Selector (Strictly restricted to admin accounts) -->
+          <!-- Role Mode Switcher (Always visible & clickable for teacher/admin on every screen) -->
           ${
-            isAdmin
+            canSwitchMode
               ? `
-                <div class="hidden sm:flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
-                  <span class="text-[11px] font-bold text-slate-500 pl-2">Mod Vizualizare:</span>
-                  <select id="admin-preview-select" class="bg-white border border-slate-300 rounded-lg px-2 py-1 font-bold text-slate-700 text-xs focus:outline-none">
-                    <option value="admin" ${effectiveRole === 'admin' ? 'selected' : ''}>Administrator</option>
-                    <option value="teacher" ${effectiveRole === 'teacher' ? 'selected' : ''}>Profesor (Preview)</option>
-                    <option value="student" ${effectiveRole === 'student' ? 'selected' : ''}>Elev (Preview)</option>
-                  </select>
+                <div class="flex items-center gap-0.5 bg-slate-100 p-1 rounded-xl border border-slate-200 text-[11px] shrink-0" id="role-mode-switcher" role="group" aria-label="Mod vizualizare">
+                  <span class="hidden md:inline text-[10px] font-bold text-slate-500 px-1.5 uppercase tracking-wide">Mod:</span>
+                  ${modeButtons
+                    .map(
+                      m => `
+                        <button type="button"
+                          data-mode="${m.role}"
+                          class="role-mode-btn px-2 sm:px-2.5 py-1 rounded-lg font-bold transition whitespace-nowrap ${
+                            effectiveRole === m.role
+                              ? m.role === 'admin'
+                                ? 'bg-blue-600 text-white shadow-xs'
+                                : m.role === 'teacher'
+                                  ? 'bg-amber-500 text-white shadow-xs'
+                                  : 'bg-emerald-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                          }"
+                          title="Comută la modul ${m.label}">
+                          <span class="sm:hidden">${m.shortLabel}</span>
+                          <span class="hidden sm:inline">${m.label}</span>
+                        </button>
+                      `
+                    )
+                    .join('')}
                 </div>
               `
               : ''
           }
 
-          <!-- User Profile Pill -->
-          <div class="flex items-center gap-2 pl-2">
-            <div class="text-right hidden md:block">
-              <div class="text-xs font-bold text-slate-900 leading-tight">${profile.full_name}</div>
-              <div class="text-[10px] text-slate-500 font-medium">
-                ${profile.class_group ? `Clasa ${profile.class_group} • ` : ''}
-                <span class="font-bold text-blue-700">${effectiveRole.toUpperCase()}</span>
+          <!-- User Profile Pill (Always visible on every page and viewport) -->
+          <div class="flex items-center gap-2 pl-2 border-l border-slate-200 min-w-0">
+            <div class="text-right min-w-0">
+              <div class="text-xs font-bold text-slate-900 leading-tight truncate max-w-[110px] sm:max-w-[200px]" title="${profile.full_name}">
+                ${profile.full_name}
+              </div>
+              <div class="text-[10px] text-slate-500 font-medium leading-tight whitespace-nowrap">
+                ${profile.class_group ? `<span class="hidden md:inline">Clasa ${profile.class_group} • </span>` : ''}
+                <span class="font-bold text-blue-700">${profile.role.toUpperCase()}</span>
+                ${
+                  canSwitchMode && effectiveRole !== profile.role
+                    ? `<span class="ml-1 px-1 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">Mod: ${effectiveRole.toUpperCase()}</span>`
+                    : ''
+                }
               </div>
             </div>
 
-            <button type="button" id="btn-header-logout" class="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition" title="Deconectare">
+            <button type="button" id="btn-header-logout" class="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition shrink-0" title="Deconectare">
               <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>
             </button>
           </div>
@@ -152,10 +187,10 @@ async function mountAppShell(rootApp) {
       </header>
 
       <!-- Main Body: Sidebar + Content -->
-      <div class="flex-1 flex overflow-hidden">
+      <div class="flex-1 flex min-h-0 overflow-hidden">
         
         <!-- Sidebar Navigation -->
-        <aside id="app-sidebar" class="w-72 bg-white border-r border-slate-200 flex flex-col fixed inset-y-0 left-0 pt-16 z-20 lg:static lg:pt-0 transform -translate-x-full lg:translate-x-0 transition-transform duration-200">
+        <aside id="app-sidebar" class="w-72 bg-white border-r border-slate-200 flex flex-col fixed inset-y-0 left-0 pt-16 z-30 lg:static lg:pt-0 lg:z-10 transform -translate-x-full lg:translate-x-0 transition-transform duration-200">
           
           <!-- Teacher/Admin Dashboard Button -->
           ${
@@ -181,11 +216,11 @@ async function mountAppShell(rootApp) {
 
         </aside>
 
-        <!-- Main Content Area -->
-        <main class="flex-1 flex flex-col overflow-y-auto bg-slate-50" id="main-content-scroll">
+        <!-- Main Content Area (single scroll container so sticky bars inside lessons/homework persist!) -->
+        <main class="flex-1 flex flex-col min-h-0 overflow-y-auto bg-slate-50" id="main-content-scroll">
           
           <!-- View Tabs Bar (Only when viewing a lesson) -->
-          <div id="lesson-view-tabs-bar" class="h-12 bg-white border-b border-slate-200 px-6 flex items-center justify-between sticky top-0 z-10 ${state.activeView === 'dashboard' ? 'hidden' : ''}">
+          <div id="lesson-view-tabs-bar" class="h-12 shrink-0 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between sticky top-0 z-20 ${state.activeView === 'dashboard' ? 'hidden' : ''}">
             <div class="flex gap-2">
               <button type="button" id="tab-btn-lesson" class="px-4 py-2 text-xs font-bold rounded-lg transition ${state.activeView === 'lesson' ? 'bg-blue-50 text-blue-600' : 'text-slate-500 hover:text-slate-800'}">
                 Lecție & Exemple
@@ -221,14 +256,41 @@ async function mountAppShell(rootApp) {
     });
   }
 
-  // Admin Preview Mode Switcher
-  const previewSelect = rootApp.querySelector('#admin-preview-select');
-  if (previewSelect) {
-    previewSelect.addEventListener('change', async () => {
-      state.previewRole = previewSelect.value;
-      await mountAppShell(rootApp);
+  // Top-left Brand / Home Link
+  const brandBtn = rootApp.querySelector('#brand-logo-btn');
+  if (brandBtn) {
+    brandBtn.addEventListener('click', () => {
+      goHome();
     });
   }
+
+  // Role Mode Switcher (Elev / Profesor / Admin)
+  rootApp.querySelectorAll('.role-mode-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const targetMode = btn.dataset.mode;
+      const wasInLesson = (state.activeView === 'lesson' || state.activeView === 'homework');
+      state.previewRole = targetMode;
+
+      if (targetMode === 'student') {
+        // Students cannot view dashboard; stay on current lesson/homework or open lesson view
+        if (state.activeView === 'dashboard') {
+          state.activeView = 'lesson';
+        }
+        state.preselectedLessonId = null;
+      } else if (targetMode === 'teacher') {
+        // In a lesson/homework, stay on the exact same lesson & tab (teacher drawer now visible)
+        state.preselectedLessonId = null;
+      } else if (targetMode === 'admin') {
+        // In a lesson/homework, open the admin dashboard with that lesson preselected
+        if (wasInLesson && state.selectedLesson) {
+          state.preselectedLessonId = state.selectedLesson.id;
+          state.activeView = 'dashboard';
+        }
+      }
+
+      await mountAppShell(rootApp);
+    });
+  });
 
   // Dashboard Nav Button
   const dashBtn = rootApp.querySelector('#btn-nav-dashboard');
@@ -248,15 +310,13 @@ async function mountAppShell(rootApp) {
   if (tabLessonBtn && tabHomeworkBtn) {
     tabLessonBtn.addEventListener('click', () => {
       state.activeView = 'lesson';
-      tabLessonBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition bg-blue-50 text-blue-600";
-      tabHomeworkBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition text-slate-500 hover:text-slate-800";
+      updateTabButtons();
       renderActiveView();
     });
 
     tabHomeworkBtn.addEventListener('click', () => {
       state.activeView = 'homework';
-      tabHomeworkBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition bg-purple-50 text-purple-600";
-      tabLessonBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition text-slate-500 hover:text-slate-800";
+      updateTabButtons();
       renderActiveView();
     });
   }
@@ -335,13 +395,46 @@ async function loadCurriculum(rootApp) {
       });
     });
 
-    // Auto-select first lesson if none selected
-    if (!state.selectedLesson && state.modules.length > 0) {
+    // Re-sync selectedLesson from fresh curriculum (fixes blank page after switching preview role)
+    let matchedLesson = null;
+    let matchedModule = null;
+    if (state.selectedLesson) {
       for (const mod of state.modules) {
-        if (mod.lessons && mod.lessons.length > 0) {
-          selectLesson(mod.id, mod.lessons[0].id);
+        const found = (mod.lessons || []).find(l => l.id === state.selectedLesson.id);
+        if (found) {
+          matchedModule = mod;
+          matchedLesson = found;
           break;
         }
+      }
+    }
+
+    if (matchedLesson) {
+      state.selectedModule = matchedModule;
+      state.selectedLesson = matchedLesson;
+      updateViewTabsVisibility();
+      updateTabButtons();
+      updateSidebarActiveItem();
+      renderActiveView();
+    } else if (state.activeView === 'dashboard') {
+      updateViewTabsVisibility();
+      updateSidebarActiveItem();
+      renderActiveView();
+    } else {
+      // Auto-select first available lesson
+      let selected = false;
+      for (const mod of state.modules) {
+        const sortedLessons = (mod.lessons || []).sort((a, b) => a.order_index - b.order_index);
+        if (sortedLessons.length > 0) {
+          selectLesson(mod.id, sortedLessons[0].id);
+          selected = true;
+          break;
+        }
+      }
+      if (!selected) {
+        state.selectedModule = null;
+        state.selectedLesson = null;
+        renderActiveView();
       }
     }
 
@@ -408,6 +501,52 @@ function updateSidebarActiveItem() {
 }
 
 /**
+ * Navigates back to the home page (first available lesson).
+ */
+function goHome() {
+  state.activeView = 'lesson';
+  for (const mod of state.modules) {
+    const sortedLessons = (mod.lessons || []).sort((a, b) => a.order_index - b.order_index);
+    if (sortedLessons.length > 0) {
+      state.selectedModule = mod;
+      state.selectedLesson = sortedLessons[0];
+      break;
+    }
+  }
+  updateViewTabsVisibility();
+  updateTabButtons();
+  updateSidebarActiveItem();
+  renderActiveView();
+
+  const sidebar = document.getElementById('app-sidebar');
+  if (sidebar && window.innerWidth < 1024) {
+    sidebar.classList.add('-translate-x-full');
+  }
+}
+
+function updateTabButtons() {
+  const tabLessonBtn = document.getElementById('tab-btn-lesson');
+  const tabHomeworkBtn = document.getElementById('tab-btn-homework');
+  if (!tabLessonBtn || !tabHomeworkBtn) return;
+
+  if (state.activeView === 'homework') {
+    tabHomeworkBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition bg-purple-50 text-purple-600";
+    tabLessonBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition text-slate-500 hover:text-slate-800";
+  } else {
+    tabLessonBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition bg-blue-50 text-blue-600";
+    tabHomeworkBtn.className = "px-4 py-2 text-xs font-bold rounded-lg transition text-slate-500 hover:text-slate-800";
+  }
+}
+
+function switchToHomework() {
+  state.activeView = 'homework';
+  updateViewTabsVisibility();
+  updateTabButtons();
+  updateSidebarActiveItem();
+  renderActiveView();
+}
+
+/**
  * Renders the active view in the primary container.
  */
 function renderActiveView() {
@@ -422,20 +561,41 @@ function renderActiveView() {
   if (scrollContainer) scrollContainer.scrollTop = 0;
 
   if (state.activeView === 'dashboard') {
-    renderTeacherDashboard(mount, profile, () => {
-      // Reload curriculum on update
-      loadCurriculum(document.getElementById('app'));
-    });
+    cleanupScopedScript('lesson');
+    cleanupScopesByPrefix('homework-');
+    clearStyleTag('lesson-scoped-css');
+    const preselectedLessonId = state.preselectedLessonId;
+    state.preselectedLessonId = null;
+    renderTeacherDashboard(
+      mount,
+      { ...profile, effectiveRole },
+      () => {
+        // Reload curriculum on update
+        loadCurriculum(document.getElementById('app'));
+      },
+      {
+        preselectedLessonId,
+        initialTab: preselectedLessonId ? 'curriculum' : null
+      }
+    );
   } else if (state.activeView === 'lesson') {
+    cleanupScopesByPrefix('homework-');
     if (state.selectedLesson) {
-      renderLesson(mount, state.selectedLesson, profile, effectiveRole);
+      renderLesson(mount, state.selectedLesson, profile, effectiveRole, {
+        onSwitchToHomework: switchToHomework
+      });
     } else {
+      cleanupScopedScript('lesson');
+      clearStyleTag('lesson-scoped-css');
       renderEmptyState(mount);
     }
   } else if (state.activeView === 'homework') {
+    cleanupScopedScript('lesson');
+    clearStyleTag('lesson-scoped-css');
     if (state.selectedLesson) {
       renderHomework(mount, state.selectedLesson, profile);
     } else {
+      cleanupScopesByPrefix('homework-');
       renderEmptyState(mount);
     }
   }
